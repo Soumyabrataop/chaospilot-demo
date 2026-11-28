@@ -1,7 +1,8 @@
 """Demo checkout API for ChaosPilot.
 
-Commit A: calls payment and inventory with no timeout of its own and no fallback.
-A slow or failing payment provider makes every order slow or failed.
+Commit B: the fix. Payment gets a 1.5 s timeout. If payment is slow or down,
+the order is still accepted and the charge is queued to retry later.
+Inventory stays required: no stock, no order.
 """
 
 import asyncio
@@ -13,8 +14,11 @@ from pydantic import BaseModel
 
 PAYMENT_URL = os.environ["PAYMENT_URL"].rstrip("/")
 INVENTORY_URL = os.environ["INVENTORY_URL"].rstrip("/")
+PAYMENT_TIMEOUT = httpx.Timeout(1.5)
+INVENTORY_TIMEOUT = httpx.Timeout(3.0)
 
 app = FastAPI(title="Demo checkout API")
+retry_queue: list[str] = []
 
 
 class Order(BaseModel):
@@ -26,9 +30,12 @@ def health():
     return {"status": "ok"}
 
 
-async def call(client: httpx.AsyncClient, base: str, order: Order) -> dict:
+async def call(base: str, order: Order, timeout: httpx.Timeout) -> dict:
     try:
-        response = await client.post(f"{base}/api/v1/transactions", json=order.model_dump())
+        async with httpx.AsyncClient(timeout=timeout) as client:
+            response = await client.post(f"{base}/api/v1/transactions", json=order.model_dump())
+    except httpx.TimeoutException:
+        return {"status": "timeout", "http_status": 504}
     except httpx.HTTPError:
         return {"status": "error", "http_status": 0}
     return {"status": "ok" if response.status_code == 200 else "error", "http_status": response.status_code}
@@ -36,12 +43,21 @@ async def call(client: httpx.AsyncClient, base: str, order: Order) -> dict:
 
 @app.post("/api/v1/transactions")
 async def checkout(order: Order):
-    # No timeout: waits as long as the dependency takes.
-    async with httpx.AsyncClient(timeout=None) as client:
-        payment, inventory = await asyncio.gather(call(client, PAYMENT_URL, order), call(client, INVENTORY_URL, order))
-    ok = payment["status"] == "ok" and inventory["status"] == "ok"
+    payment, inventory = await asyncio.gather(
+        call(PAYMENT_URL, order, PAYMENT_TIMEOUT),
+        call(INVENTORY_URL, order, INVENTORY_TIMEOUT),
+    )
+    if inventory["status"] != "ok":
+        status = "failed"
+    elif payment["status"] == "ok":
+        status = "completed"
+    else:
+        # Fallback: accept the order and charge it later.
+        retry_queue.append(order.transaction_id)
+        payment = {**payment, "status": "deferred"}
+        status = "completed"
     return {
         "transaction_id": order.transaction_id,
-        "status": "completed" if ok else "failed",
+        "status": status,
         "dependencies": {"payment": payment, "inventory": inventory},
     }
